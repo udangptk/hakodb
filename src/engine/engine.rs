@@ -4319,6 +4319,53 @@ impl Hako {
     fn rebind_cached_plan(plan: &mut crate::query::plan::QueryPlan, query: &Query) {
         use std::ops::Bound;
 
+        // #524: the plan's predicate must follow the live query. The cache
+        // key deliberately OMITS the range bound that rides the ORDER BY (the
+        // same shape with a different bound must hit the same cached plan -
+        // the keyset-page lanes rely on it), so the cached plan still holds
+        // the FIRST query's bound. The scan's bounds are rewritten below,
+        // but the plan's filter was not - and the residual re-checks the
+        // plan's filters whenever the plan is not index-satisfied, so the
+        // widened scan was cut back to the OLD bound and the second query
+        // dropped rows.
+        //
+        // Only a range filter can be stale: every other filter's value is
+        // part of the key, so the live value IS the cached value (the
+        // rewrite is a no-op for them). The k-th range filter of a field
+        // and operator takes the k-th live filter's value with the same
+        // field and operator (the planner's own filter surgery - the
+        // Traverse marker is dropped from the plan's list - shifts the
+        // positions, so the ordinal is counted, not the index).
+        for pi in 0..plan.filters.len() {
+            let op = plan.filters[pi].op;
+            if !matches!(
+                op,
+                crate::query::filter::Operator::Gt
+                    | crate::query::filter::Operator::Gte
+                    | crate::query::filter::Operator::Lt
+                    | crate::query::filter::Operator::Lte
+            ) {
+                continue;
+            }
+            let field = plan.filters[pi].field.as_str();
+            let k = plan.filters[..pi]
+                .iter()
+                .filter(|p| p.op == op && p.field.as_str() == field)
+                .count();
+            if let Some(qf) = query
+                .filters
+                .iter()
+                .filter(|q| q.op == op && q.field.as_str() == field)
+                .nth(k)
+            {
+                // The common case (a fresh plan, or a bound the key hashed)
+                // is the same value - no clone, no allocation.
+                if plan.filters[pi].value != qf.value {
+                    plan.filters[pi].value = qf.value.clone();
+                }
+            }
+        }
+
         // Offset now keys the plan cache, so the planner's own scan_limit is
         // already correct for this query. Rewriting it here over-fetched for
         // SortedKeys/FTS plans whose limit is intentionally bare (PR #344
