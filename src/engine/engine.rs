@@ -5869,7 +5869,13 @@ impl Hako {
         bytes: &[u8],
         plan: &crate::query::plan::QueryPlan,
     ) -> bool {
-        crate::query::executor::worker::matches_filters_view(doc_id, bytes, plan)
+        // #532: this associated fn carries no engine handle, so no blob
+        // manager reaches the matcher here — it fails closed on the
+        // mixed BlobLink/Binary pair (compare_values) instead of
+        // fabricating equality. Identical-bytes watch events on blob
+        // fields are the ceiling; upgrade is a manager-carrying watch
+        // matcher.
+        crate::query::executor::worker::matches_filters_view(doc_id, bytes, plan, None)
     }
 
     /// Raw stored bytes for one document (watch event hydration without a
