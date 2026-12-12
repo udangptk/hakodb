@@ -103,16 +103,22 @@ fn blob_compare(
 ) -> Option<bool> {
     let Value::BlobLink { offset, len } = val else { return None };
     let bytes = blob_manager?.read_at(*offset, *len).ok()?;
+    blob_decide(&bytes, op, filter)
+}
+
+/// `blob_compare` on already-read bytes (the per-row cache in
+/// `apply_filter_logic` reads once for every filter on the field).
+fn blob_decide(bytes: &[u8], op: &Operator, filter: &Value) -> Option<bool> {
     match op {
         Operator::In => match filter {
             Value::Array(items) => Some(
                 items
                     .iter()
-                    .any(|it| blob_compare_bytes(&bytes, &Operator::Eq, it).unwrap_or(false)),
+                    .any(|it| blob_compare_bytes(bytes, &Operator::Eq, it).unwrap_or(false)),
             ),
             _ => None,
         },
-        _ => blob_compare_bytes(&bytes, op, filter),
+        _ => blob_compare_bytes(bytes, op, filter),
     }
 }
 
@@ -886,12 +892,23 @@ fn check_metadata_filters(
 #[inline]
 fn apply_filter_logic(key: &str, val: &Value, plan: &crate::query::plan::QueryPlan, and_matches: &mut [bool], or_group_results: &mut [bool], blob_manager: BlobManagerRef<'_>) {
     // #532/#540: a stored BlobLink decides by its bytes (resolved per
-    // filter type), not by the Ord fallback. `blob_compare` decides
-    // only when it resolved; otherwise the semantic compare runs on
+    // filter type), not by the Ord fallback. The bytes are read once
+    // per row and cached across this field's predicates; unresolved
+    // (no link/manager/read) falls back to the semantic compare on
     // the link itself (fail-closed arm in compare_values).
-    let decide = |op: &Operator, filter: &Value| -> bool {
-        blob_compare(val, op, filter, blob_manager)
-            .unwrap_or_else(|| crate::query::filter::compare_values(val, op, filter))
+    let mut blob_bytes: Option<Option<Vec<u8>>> = None;
+    let mut decide = |op: &Operator, filter: &Value| -> bool {
+        if let Value::BlobLink { offset, len } = val {
+            if let Some(mgr) = blob_manager {
+                let bytes = blob_bytes.get_or_insert_with(|| mgr.read_at(*offset, *len).ok());
+                if let Some(bytes) = bytes {
+                    if let Some(verdict) = blob_decide(bytes, op, filter) {
+                        return verdict;
+                    }
+                }
+            }
+        }
+        crate::query::filter::compare_values(val, op, filter)
     };
     for (i, f) in plan.filters.iter().enumerate() {
         if !and_matches[i] && key == f.field
