@@ -336,14 +336,16 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
         (Value::Int(a), Value::Int(b)) => eval_ordering(a.cmp(b), op),
         (Value::Timestamp(a), Value::Timestamp(b)) => eval_ordering(a.cmp(b), op),
         (Value::Binary(a), Value::Binary(b)) => eval_ordering(a.cmp(b), op),
-        // #532: a BlobLink against a Binary has no verdict here — the
-        // bytes live in the blob store, not in the value. The matcher
-        // lanes resolve the link to its bytes before comparing; this arm
-        // is defense for callers without a blob manager, so the mixed
-        // pair can never fabricate equality through the Ord fallback's
-        // `Equal` (the bug: every Binary Eq matched every blob field).
-        // Ne passes (a blob is never proven equal here); Eq and the
-        // ordering operators fail closed.
+        // #532/#540: a BlobLink against a Binary has no verdict here —
+        // the bytes live in the blob store, not in the value. The matcher
+        // lanes resolve the link to its bytes before comparing (per
+        // filter type); this arm is defense for callers without a blob
+        // manager, so the mixed pair can never fabricate equality
+        // through the Ord fallback's `Equal` (the bug: every Binary Eq
+        // matched every blob field). Ne passes (a blob is never proven
+        // equal here); Eq and the ordering operators fail closed. A
+        // BlobLink against a String reaches the weight fallback below
+        // manager-less — Eq fails closed there too.
         (Value::BlobLink { .. }, Value::Binary(_)) | (Value::Binary(_), Value::BlobLink { .. }) => {
             matches!(op, Operator::Ne)
         }

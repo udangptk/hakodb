@@ -75,9 +75,19 @@ fn byte_safe(v: &Value) -> bool {
 /// closed on the mixed pair instead of fabricating equality.
 pub(crate) type BlobManagerRef<'a> = Option<&'a std::sync::Arc<crate::storage::blob::BlobManager>>;
 
-/// The resolved bytes of a `BlobLink` as a `Binary` value, for comparison
-/// only (the returned document keeps the inflate path). `None` when the
-/// value is no link, no manager is available, or the read fails.
+/// #532/#540: decide a `BlobLink` stored value against one filter by
+/// its bytes. `Some(verdict)` when resolved and decided; `None` when
+/// the value is no link, no manager is available, the read fails, or
+/// the filter type has no byte verdict here — the caller then falls
+/// back to `compare_values` on the link itself (fail-closed arm).
+///
+/// Resolution follows the FILTER's type, because the link does not
+/// record whether the original field was String or Binary (the read
+/// path's inflate makes the same choice): a Binary filter compares
+/// `Binary(bytes)`, a String filter compares `String(bytes)` when the
+/// bytes are valid UTF-8 (invalid → decided `false` for Eq-family,
+/// via the String construction failing: see below). Other filter
+/// types stay unresolved.
 ///
 /// ponytail: bytes are read from the blob file, so a link whose queue
 /// entry has not drained yet (Manual durability, between `put` and
@@ -85,16 +95,40 @@ pub(crate) type BlobManagerRef<'a> = Option<&'a std::sync::Arc<crate::storage::b
 /// window `get` serves from the queue. Ceiling: identical-bytes matches
 /// can miss in that window; upgrade path is resolving from
 /// `BlobPendingData` at the pointer sites that still know it.
-fn resolve_blob_for_compare(val: &Value, blob_manager: BlobManagerRef<'_>) -> Option<Value> {
+fn blob_compare(
+    val: &Value,
+    op: &Operator,
+    filter: &Value,
+    blob_manager: BlobManagerRef<'_>,
+) -> Option<bool> {
     let Value::BlobLink { offset, len } = val else { return None };
-    blob_manager?.read_at(*offset, *len).ok().map(Value::Binary)
+    let bytes = blob_manager?.read_at(*offset, *len).ok()?;
+    match op {
+        Operator::In => match filter {
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .any(|it| blob_compare_bytes(&bytes, &Operator::Eq, it).unwrap_or(false)),
+            ),
+            _ => None,
+        },
+        _ => blob_compare_bytes(&bytes, op, filter),
+    }
 }
 
-/// Does this filter value target stored bytes (a Binary, or an In list
-/// holding one)? Only then can resolution change the verdict.
-fn filter_targets_binary(v: &Value) -> bool {
-    matches!(v, Value::Binary(_))
-        || matches!(v, Value::Array(a) if a.iter().any(|x| matches!(x, Value::Binary(_))))
+/// One resolved comparison: `bytes` as the filter's own type.
+fn blob_compare_bytes(bytes: &[u8], op: &Operator, filter: &Value) -> Option<bool> {
+    use crate::query::filter::compare_values;
+    match filter {
+        Value::Binary(_) => Some(compare_values(&Value::Binary(bytes.to_vec()), op, filter)),
+        Value::String(_) => match std::str::from_utf8(bytes) {
+            Ok(s) => Some(compare_values(&Value::String(s.to_string()), op, filter)),
+            // Invalid UTF-8 can never equal a String filter's text;
+            // ordering verdicts on it are meaningless — fail closed.
+            Err(_) => Some(matches!(op, Operator::Ne)),
+        },
+        _ => None,
+    }
 }
 
 pub fn run_task(task: QueryTask) -> Vec<(String, HakoDoc)> {
@@ -851,26 +885,22 @@ fn check_metadata_filters(
 
 #[inline]
 fn apply_filter_logic(key: &str, val: &Value, plan: &crate::query::plan::QueryPlan, and_matches: &mut [bool], or_group_results: &mut [bool], blob_manager: BlobManagerRef<'_>) {
-    // #532: a stored BlobLink compared against a Binary filter decides by
-    // its bytes, not by the Ord fallback's Equal. Resolve once, only when
-    // a Binary-targeting predicate looks at this field.
-    let resolved = if matches!(val, Value::BlobLink { .. })
-        && plan.filters.iter().chain(plan.or_groups.iter().flatten())
-            .any(|f| f.field == key && filter_targets_binary(&f.value))
-    {
-        resolve_blob_for_compare(val, blob_manager)
-    } else {
-        None
+    // #532/#540: a stored BlobLink decides by its bytes (resolved per
+    // filter type), not by the Ord fallback. `blob_compare` decides
+    // only when it resolved; otherwise the semantic compare runs on
+    // the link itself (fail-closed arm in compare_values).
+    let decide = |op: &Operator, filter: &Value| -> bool {
+        blob_compare(val, op, filter, blob_manager)
+            .unwrap_or_else(|| crate::query::filter::compare_values(val, op, filter))
     };
-    let val = resolved.as_ref().unwrap_or(val);
     for (i, f) in plan.filters.iter().enumerate() {
         if !and_matches[i] && key == f.field
-            && crate::query::filter::compare_values(val, &f.op, &f.value) { and_matches[i] = true; }
+            && decide(&f.op, &f.value) { and_matches[i] = true; }
     }
     for (gi, group) in plan.or_groups.iter().enumerate() {
         if or_group_results[gi] { continue; }
         for f in group {
-            if key == f.field && crate::query::filter::compare_values(val, &f.op, &f.value) {
+            if key == f.field && decide(&f.op, &f.value) {
                 or_group_results[gi] = true;
             }
         }
@@ -1312,13 +1342,11 @@ fn compare_raw_bytes(tag: u8, data: &[u8], op: &Operator, b: &Value, blob_manage
     // If we successfully resolved a value from the disk,
     // run it through the flexible comparison logic.
     if let Some(val) = physical_val {
-        // #532: a blob field decides by its bytes against a Binary
-        // filter, resolved here (the raw lane has the manager in scope
-        // at every entry). Unresolved, compare_values fails closed.
-        if filter_targets_binary(b) {
-            if let Some(resolved) = resolve_blob_for_compare(&val, blob_manager) {
-                return crate::query::filter::compare_values(&resolved, op, b);
-            }
+        // #532/#540: a blob field decides by its bytes, resolved here
+        // per filter type (the raw lane has the manager in scope at
+        // every entry). Unresolved, compare_values fails closed.
+        if let Some(verdict) = blob_compare(&val, op, b, blob_manager) {
+            return verdict;
         }
         return crate::query::filter::compare_values(&val, op, b);
     }
