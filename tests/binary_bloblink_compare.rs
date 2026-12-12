@@ -183,6 +183,118 @@ fn string_filter_matches_blob_string() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Indexed plan actually taken: >50×worker_count rows so the planner's
+/// index heuristic engages (the 2-doc tests above ride the sweep). The
+/// mismatch shape must still not match the blob. The identical-bytes
+/// indexed shape is #567 (blob-backed index keys never match a Binary
+/// lookup) — deliberately not asserted here.
+#[test]
+fn binary_filter_indexed_plan_matches() {
+    let dir = tmp("blob-idxplan");
+    let db = open_db(&dir);
+    let mut batch = Vec::new();
+    for i in 0..1000usize {
+        let mut d = HakoDoc::default();
+        d.insert("token", Value::Binary(format!("tok{i:06}").into_bytes()));
+        batch.push(hakodb::engine::BatchMutation::Put {
+            collection: "recs".into(),
+            doc_id: format!("d{i:04}"),
+            doc: d,
+        });
+    }
+    let mut big = HakoDoc::default();
+    big.insert("token", Value::Binary(vec![7u8; 1024 * 1024]));
+    batch.push(hakodb::engine::BatchMutation::Put {
+        collection: "recs".into(),
+        doc_id: "big".into(),
+        doc: big,
+    });
+    db.write_batch(batch).expect("seed");
+    db.create_index("recs", "token").expect("index");
+    quiesce(&db);
+
+    let q = eq_token(Value::Binary(b"tok000123".to_vec()));
+    let plan = db.explain(q.clone()).expect("explain");
+    assert!(
+        matches!(
+            plan.scan,
+            hakodb::query::plan::ScanType::SecondaryIndex { .. }
+                | hakodb::query::plan::ScanType::UnionIndex { .. }
+        ),
+        "expected an index plan at 1000 rows, got {:?}",
+        plan.scan
+    );
+    assert_eq!(
+        ids(&db, q),
+        vec!["d0123"],
+        "indexed Eq must find the inline doc and not the blob"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `In` resolves per element type in the sweep path (#538 scope);
+/// multi-predicate filters on one blob field decide by the same bytes.
+#[test]
+fn binary_in_and_multi_predicate_match() {
+    let dir = tmp("blob-in");
+    let db = open_db(&dir);
+    let mut big = HakoDoc::default();
+    big.insert("token", Value::Binary(vec![7u8; 1024 * 1024]));
+    db.put("recs", "big", &big).expect("put big");
+    let mut small = HakoDoc::default();
+    small.insert("token", Value::Binary(SMALL.to_vec()));
+    db.put("recs", "small", &small).expect("put small");
+    quiesce(&db);
+
+    let in_q = Query::new("recs").where_filter(
+        "token",
+        Operator::In,
+        Value::Array(vec![Value::Binary(SMALL.to_vec()), Value::Binary(b"nope".to_vec())]),
+    );
+    assert_eq!(ids(&db, in_q), vec!["small"], "In resolves the matching element");
+
+    let in_big = Query::new("recs").where_filter(
+        "token",
+        Operator::In,
+        Value::Array(vec![Value::Binary(vec![7u8; 1024 * 1024])]),
+    );
+    assert_eq!(ids(&db, in_big), vec!["big"], "In with the blob's bytes matches it");
+
+    let multi = Query::new("recs")
+        .where_filter("token", Operator::Eq, Value::Binary(vec![7u8; 1024 * 1024]))
+        .where_filter("token", Operator::Ne, Value::Binary(SMALL.to_vec()));
+    assert_eq!(ids(&db, multi), vec!["big"], "two predicates on the blob field agree");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unindexed ORDER BY over a blob field sorts by the resolved values
+/// (the indexed order is #567's hole, not asserted here).
+#[test]
+fn blob_field_order_by_unindexed() {
+    let dir = tmp("blob-order");
+    let db = open_db_threshold(&dir, 16 * 1024);
+    for (id, first) in [("third", b'c'), ("first", b'a'), ("second", b'b')] {
+        let mut d = HakoDoc::default();
+        let mut payload = vec![first; 20 * 1024];
+        payload[1] = b'x';
+        d.insert("payload", Value::String(String::from_utf8(payload).unwrap()));
+        db.put("strings", id, &d).expect("put");
+    }
+    quiesce(&db);
+
+    let ordered: Vec<String> = db
+        .query(Query::new("strings").order_by("payload", true))
+        .expect("query")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ordered, vec!["first", "second", "third"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #540 resolution semantics: the link does not record String-vs-Binary
 /// (the read path's inflate flips ASCII blobs to String too), so
 /// resolution follows the FILTER's type. A Binary filter matches a

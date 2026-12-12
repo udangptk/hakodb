@@ -5875,7 +5875,12 @@ impl Hako {
         // fabricating equality. Identical-bytes watch events on blob
         // fields are the ceiling; upgrade is a manager-carrying watch
         // matcher.
-        crate::query::executor::worker::matches_filters_view(doc_id, bytes, plan, None)
+        crate::query::executor::worker::matches_filters_view(
+            doc_id,
+            bytes,
+            plan,
+            &mut crate::query::executor::worker::BlobCtx::new(None),
+        )
     }
 
     /// Raw stored bytes for one document (watch event hydration without a
