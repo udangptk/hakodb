@@ -309,6 +309,134 @@ fn blob_field_order_by_unindexed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #566: `NotIn`/`Between` carry array right-hand sides too — they must
+/// decide on the resolved bytes, with the same verdict inline and blob
+/// fields give (the parity rule). Binary side first.
+#[test]
+fn binary_notin_between_match_inline() {
+    let big_bytes = vec![7u8; 1024 * 1024];
+    let seed = |db: &Hako| {
+        let mut big = HakoDoc::default();
+        big.insert("token", Value::Binary(big_bytes.clone()));
+        db.put("recs", "big", &big).expect("put big");
+        let mut small = HakoDoc::default();
+        small.insert("token", Value::Binary(SMALL.to_vec()));
+        db.put("recs", "small", &small).expect("put small");
+        quiesce(db);
+    };
+    let dir_blob = tmp("blob-notin");
+    let blob_db = open_db(&dir_blob);
+    seed(&blob_db);
+    let dir_inline = tmp("inline-notin");
+    let inline_db = open_db_threshold(&dir_inline, 2 * 1024 * 1024);
+    seed(&inline_db);
+
+    let cases: Vec<(Query, Vec<&str>, &str)> = vec![
+        (
+            Query::new("recs").where_filter(
+                "token",
+                Operator::NotIn,
+                Value::Array(vec![Value::Binary(SMALL.to_vec())]),
+            ),
+            vec!["big"],
+            "NotIn [small]: blob bytes differ, inline small is listed",
+        ),
+        (
+            Query::new("recs").where_filter(
+                "token",
+                Operator::NotIn,
+                Value::Array(vec![Value::Binary(big_bytes.clone())]),
+            ),
+            vec!["small"],
+            "NotIn [big bytes]: the blob holds exactly B, so it is IN",
+        ),
+        (
+            Query::new("recs").where_filter(
+                "token",
+                Operator::Between,
+                Value::Array(vec![
+                    Value::Binary(vec![6u8; 1024 * 1024]),
+                    Value::Binary(vec![8u8; 1024 * 1024]),
+                ]),
+            ),
+            vec!["big"],
+            "Between [6.., 8..]: 7-bytes inside (lexicographic on length+bytes); small is shorter and sorts before lo",
+        ),
+        (
+            Query::new("recs").where_filter(
+                "token",
+                Operator::Between,
+                Value::Array(vec![
+                    Value::Binary(vec![8u8; 1024 * 1024]),
+                    Value::Binary(vec![9u8; 1024 * 1024]),
+                ]),
+            ),
+            vec![],
+            "Between [8.., 9..]: nothing inside",
+        ),
+    ];
+    for (q, expected, what) in cases {
+        assert_eq!(ids(&inline_db, q.clone()), expected, "inline truth: {what}");
+        assert_eq!(ids(&blob_db, q), expected, "blob parity: {what}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_blob);
+    let _ = std::fs::remove_dir_all(&dir_inline);
+}
+
+/// #566 String side: `NotIn`/`Between` over a String blob field decide
+/// on the resolved text, matching the inline verdicts.
+#[test]
+fn string_notin_between_match_inline() {
+    let text: String = "cross-type-".repeat(2048);
+    let seed = |db: &Hako| {
+        let mut d = HakoDoc::default();
+        d.insert("payload", Value::String(text.clone()));
+        db.put("strings", "text", &d).expect("put text");
+        let mut e = HakoDoc::default();
+        e.insert("payload", Value::String("other".repeat(4000)));
+        db.put("strings", "other", &e).expect("put other");
+        quiesce(db);
+    };
+    let dir_blob = tmp("blob-notin-str");
+    let blob_db = open_db_threshold(&dir_blob, 16 * 1024);
+    seed(&blob_db);
+    let dir_inline = tmp("inline-notin-str");
+    let inline_db = open_db_threshold(&dir_inline, 1024 * 1024);
+    seed(&inline_db);
+
+    let cases: Vec<(Query, Vec<&str>, &str)> = vec![
+        (
+            Query::new("strings").where_filter(
+                "payload",
+                Operator::NotIn,
+                Value::Array(vec![Value::String(text.clone())]),
+            ),
+            vec!["other"],
+            "NotIn [text]: the blob holds exactly the listed text",
+        ),
+        (
+            Query::new("strings").where_filter(
+                "payload",
+                Operator::Between,
+                Value::Array(vec![
+                    Value::String("a".repeat(20000)),
+                    Value::String("d".repeat(20000)),
+                ]),
+            ),
+            vec!["text"],
+            "Between [a.., d..]: 'cross-type-...' inside, 'other...' above hi",
+        ),
+    ];
+    for (q, expected, what) in cases {
+        assert_eq!(ids(&inline_db, q.clone()), expected, "inline truth: {what}");
+        assert_eq!(ids(&blob_db, q), expected, "blob parity: {what}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_blob);
+    let _ = std::fs::remove_dir_all(&dir_inline);
+}
+
 /// #540 resolution semantics: the link does not record String-vs-Binary
 /// (the read path's inflate flips ASCII blobs to String too), so
 /// resolution follows the FILTER's type. A Binary filter matches a

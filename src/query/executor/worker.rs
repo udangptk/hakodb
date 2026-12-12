@@ -144,6 +144,29 @@ fn blob_decide(bytes: &[u8], op: &Operator, filter: &Value) -> Option<bool> {
             ),
             _ => None,
         },
+        // #566: the other array-shaped operators decide on the bytes
+        // too. NotIn is In negated per element; Between is the two
+        // bounds compared as the inline path compares them. An
+        // undecidable element/bound type (Int/Float/Map against
+        // blob-sized bytes) can never Eq-match the resolved value,
+        // so it counts as not-equal (NotIn) / fails the bound
+        // (Between: unresolved -> None, caller fails closed).
+        Operator::NotIn => match filter {
+            Value::Array(items) => Some(
+                !items
+                    .iter()
+                    .any(|it| blob_compare_bytes(bytes, &Operator::Eq, it).unwrap_or(false)),
+            ),
+            _ => None,
+        },
+        Operator::Between => match filter {
+            Value::Array(bounds) if bounds.len() == 2 => {
+                let lo = blob_compare_bytes(bytes, &Operator::Gte, &bounds[0])?;
+                let hi = blob_compare_bytes(bytes, &Operator::Lte, &bounds[1])?;
+                Some(lo && hi)
+            }
+            _ => None,
+        },
         _ => blob_compare_bytes(bytes, op, filter),
     }
 }
