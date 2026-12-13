@@ -158,12 +158,16 @@ impl PlanCache {
         // planner's exhaustiveness rule and replan. Sweep plans are
         // always valid here (they already are the fail-closed answer).
         if !matches!(plan.scan, crate::query::plan::ScanType::FullCollection)
-            && crate::query::planner::QueryPlanner::ambiguous_distrusted(
+            && (crate::query::planner::QueryPlanner::ambiguous_distrusted(
                 indexes,
                 &plan.collection,
                 &plan.filters,
                 &plan.or_groups,
-            )
+            ) || crate::query::planner::QueryPlanner::blob_order_distrusted(
+                indexes,
+                &plan.collection,
+                &plan.order_by,
+            ))
         {
             return false;
         }

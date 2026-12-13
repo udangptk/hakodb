@@ -326,7 +326,9 @@ impl QueryPlanner {
         // (distrusted numeric filter + indexed ORDER BY); upgrade path is
         // gating only the claiming paths. The same-type common shape
         // (flags clean) keeps the index untouched.
-        if Self::ambiguous_distrusted(indexes, &query.collection, &query.filters, &query.or_groups) {
+        if Self::ambiguous_distrusted(indexes, &query.collection, &query.filters, &query.or_groups)
+            || Self::blob_order_distrusted(indexes, &query.collection, &query.order_by)
+        {
             return Self::make_plan(query, ScanType::FullCollection, None, false, false);
         }
 
@@ -1165,8 +1167,15 @@ impl QueryPlanner {
             }),
             Value::Float(_) => sec.map_or(no_claimer, |s| !s.has_noncanonical_numeric_string()),
             Value::String(s) if crate::query::filter::parse_bool_like(s).is_some() => {
-                sec.map_or(no_claimer, |s| !s.has_bool_key())
+                sec.map_or(no_claimer, |s| !s.has_bool_key() && !s.has_blob_key())
             }
+            // #567: a Binary/String exact-key probe can never match a
+            // type-11 BlobLink key (it carries the blob's offset, not
+            // its bytes), so a field holding blob keys fails closed.
+            // No secondary map → trusted: no secondary claim exists to
+            // distrust (composite claims keep their pre-existing
+            // semantics, the #535-range-gate scoping).
+            Value::Binary(_) | Value::String(_) => sec.is_none_or(|s| !s.has_blob_key()),
             // #573: a Bool candidate reads as 0/1 against an Int, so a
             // stored `Int(0)`/`Int(1)` matches it - and the alternatives
             // union enumerates no numeric spelling for a Bool, so no
@@ -1346,6 +1355,21 @@ impl QueryPlanner {
             .get(collection)
             .and_then(|m| m.get(field));
         let Some(sec) = sec else { return true };
+        // #567: a Binary/String bound can never match the type-11
+        // blob keys a range walk enumerates (and the walk orders them
+        // by offset, not content) - fail closed on blob-holding fields.
+        if sec.has_blob_key() {
+            let blob_bound = match value {
+                Value::Binary(_) | Value::String(_) => true,
+                Value::Array(items) => items
+                    .iter()
+                    .any(|v| matches!(v, Value::Binary(_) | Value::String(_))),
+                _ => false,
+            };
+            if blob_bound {
+                return false;
+            }
+        }
         match op {
             Operator::Between => match value {
                 Value::Array(bounds) if bounds.len() == 2 => {
@@ -1375,6 +1399,24 @@ impl QueryPlanner {
         }
     }
 
+    /// #567: an ORDER BY over a blob-holding field must not ride an
+    /// index walk — type-11 keys order by blob offset, not content.
+    /// ponytail: universal (any secondary on the field) until #591's
+    /// claimed-fields gate lands; the blob check moves with it.
+    pub(crate) fn blob_order_distrusted(
+        indexes: &IndexManager,
+        collection: &str,
+        order_by: &[super::order::OrderBy],
+    ) -> bool {
+        order_by.iter().any(|o| {
+            indexes
+                .secondary
+                .get(collection)
+                .and_then(|m| m.get(&o.field))
+                .is_some_and(|s| s.has_blob_key())
+        })
+    }
+
     /// #526/#542/#548: does any candidate (AND filters or OR groups)
     /// fall in a class an exact-key or range index claim can hide rows
     /// for, and fail the matching exhaustiveness check? Shared by the
@@ -1389,9 +1431,18 @@ impl QueryPlanner {
     ) -> bool {
         fn exact_risky(v: &Value) -> bool {
             // #573: a Bool candidate is risky too - the bool bridge
-            // accepts the stored `Int(0)`/`Int(1)` rows.
-            matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_))
-                || matches!(v, Value::String(s) if crate::query::filter::parse_bool_like(s).is_some())
+            // accepts the stored `Int(0)`/`Int(1)` rows. #567: every
+            // String and Binary candidate is risky too - a type-11
+            // BlobLink key can never match their exact-key probes
+            // (claim_exhaustive decides by the field's blob flag).
+            matches!(
+                v,
+                Value::Int(_)
+                    | Value::Float(_)
+                    | Value::Bool(_)
+                    | Value::Binary(_)
+                    | Value::String(_)
+            )
         }
         let check = |field: &str, op: &Operator, value: &Value| -> bool {
             match op {
@@ -1407,7 +1458,11 @@ impl QueryPlanner {
                     _ => false,
                 },
                 Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte | Operator::Between => {
-                    Self::bridged_bound(value)
+                    // #567: Binary/String bounds are range-risky too
+                    // (type-11 blob keys sit outside their groups).
+                    let blob_bound = matches!(value, Value::Binary(_) | Value::String(_))
+                        || matches!(value, Value::Array(items) if items.iter().any(|v| matches!(v, Value::Binary(_) | Value::String(_))));
+                    (Self::bridged_bound(value) || blob_bound)
                         && !Self::range_claim_exhaustive(indexes, collection, field, op, value)
                 }
                 _ => false,

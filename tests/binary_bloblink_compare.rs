@@ -229,13 +229,11 @@ fn binary_filter_indexed_plan_matches() {
 
     let q = eq_token(Value::Binary(b"tok000123".to_vec()));
     let plan = db.explain(q.clone()).expect("explain");
+    // #567: the field holds a BlobLink key, so the planner fails closed
+    // to the sweep instead of claiming the (blind) secondary index.
     assert!(
-        matches!(
-            plan.scan,
-            hakodb::query::plan::ScanType::SecondaryIndex { .. }
-                | hakodb::query::plan::ScanType::UnionIndex { .. }
-        ),
-        "expected an index plan at 1000 rows, got {:?}",
+        matches!(plan.scan, hakodb::query::plan::ScanType::FullCollection),
+        "blob-holding field must sweep, got {:?}",
         plan.scan
     );
     assert_eq!(

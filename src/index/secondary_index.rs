@@ -76,6 +76,15 @@ pub struct SecondaryIndex {
     /// key can see them. Same derived/monotonic contract.
     #[serde(skip)]
     has_bridge_int_key: bool,
+    /// #567: does any key carry a `BlobLink` (tag 11, the blob's
+    /// OFFSET, not its bytes)? A Binary/String lookup probes type-5/4
+    /// keys and can never match a type-11 key, and the type-11 group
+    /// sorts by offset, not by content - so an index claim over this
+    /// field (Eq/In/range/ORDER BY) disagrees with the sweep. The
+    /// planner fails closed to the sweep when this is set. Same
+    /// derived/monotonic contract.
+    #[serde(skip)]
+    has_blob_key: bool,
 }
 /// (#526 cross-type risk of one encoded key; #560 the numeric TYPE it
 /// carries): a Bool key (tag 1), or a String key (tag 4: len-prefixed
@@ -85,11 +94,11 @@ pub struct SecondaryIndex {
 /// Anything else — including a truncated key — risks nothing.
 ///
 /// Returns (noncanonical, any-numeric, boolean, int, float, any-string).
-fn key_cross_type_risk(bytes: &[u8]) -> (bool, bool, bool, bool, bool, bool) {
+fn key_cross_type_risk(bytes: &[u8]) -> (bool, bool, bool, bool, bool, bool, bool) {
     match bytes.first() {
-        Some(1) => (false, false, true, false, false, false),
-        Some(2) => (false, false, false, true, false, false),
-        Some(3) => (false, false, false, false, true, false),
+        Some(1) => (false, false, true, false, false, false, false),
+        Some(2) => (false, false, false, true, false, false, false),
+        Some(3) => (false, false, false, false, true, false, false),
         Some(4) => {
             let len = bytes
                 .get(1..5)
@@ -106,9 +115,11 @@ fn key_cross_type_risk(bytes: &[u8]) -> (bool, bool, bool, bool, bool, bool) {
                         |i| (i.to_string() != s, true),
                     )
                 });
-            (noncanonical, numeric, false, false, false, true)
+            (noncanonical, numeric, false, false, false, true, false)
         }
-        _ => (false, false, false, false, false, false),
+        // #567: a BlobLink key (tag 11: offset + len, no bytes).
+        Some(11) => (false, false, false, false, false, false, true),
+        _ => (false, false, false, false, false, false, false),
     }
 }
 
@@ -137,8 +148,9 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             (false, false, false);
         let (mut has_int_key, mut has_float_key, mut has_string_key, mut has_bridge_int_key) =
             (false, false, false, false);
+        let mut has_blob_key = false;
         for key in map.keys() {
-            let (noncanonical, numeric, boolean, int, float, string) =
+            let (noncanonical, numeric, boolean, int, float, string, blob) =
                 key_cross_type_risk(key.as_bytes());
             has_noncanonical_numeric_string |= noncanonical;
             has_numeric_string |= numeric;
@@ -146,6 +158,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             has_int_key |= int;
             has_float_key |= float;
             has_string_key |= string;
+            has_blob_key |= blob;
             has_bridge_int_key |= is_bridge_int_key(key.as_bytes());
         }
         Ok(Self {
@@ -158,6 +171,7 @@ impl<'de> Deserialize<'de> for SecondaryIndex {
             has_float_key,
             has_string_key,
             has_bridge_int_key,
+            has_blob_key,
         })
     }
 }
@@ -192,6 +206,11 @@ impl SecondaryIndex {
         self.has_bool_key
     }
 
+    /// #567: any BlobLink key in this index (see the field doc).
+    pub fn has_blob_key(&self) -> bool {
+        self.has_blob_key
+    }
+
     /// #560: any Int key in this index (see the field doc).
     pub fn has_int_key(&self) -> bool {
         self.has_int_key
@@ -220,13 +239,14 @@ impl SecondaryIndex {
     }
 
     fn note_key(&mut self, bytes: &[u8]) {
-        let (noncanonical, numeric, boolean, int, float, string) = key_cross_type_risk(bytes);
+        let (noncanonical, numeric, boolean, int, float, string, blob) = key_cross_type_risk(bytes);
         self.has_noncanonical_numeric_string |= noncanonical;
         self.has_numeric_string |= numeric;
         self.has_bool_key |= boolean;
         self.has_int_key |= int;
         self.has_float_key |= float;
         self.has_string_key |= string;
+        self.has_blob_key |= blob;
         self.has_bridge_int_key |= is_bridge_int_key(bytes);
     }
 
@@ -286,6 +306,7 @@ impl SecondaryIndex {
         self.has_float_key = false;
         self.has_string_key = false;
         self.has_bridge_int_key = false;
+        self.has_blob_key = false;
     }
 }
 
@@ -388,12 +409,18 @@ mod tests {
         index.insert_borrowed(numeric.as_bytes(), Arc::from("d3"));
         index.insert_borrowed(&[1u8, 1], Arc::from("d4"));
         assert!(index.has_noncanonical_numeric_string() && index.has_bool_key());
+        // #567: a type-11 BlobLink key (offset + len, no bytes).
+        assert!(!index.has_blob_key());
+        let blob_key = IndexKey::from_bytes(&[11u8, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 4]);
+        index.insert_borrowed(blob_key.as_bytes(), Arc::from("d5"));
+        assert!(index.has_blob_key());
 
         // Load rebuilds both.
         let loaded: SecondaryIndex =
             bincode::deserialize(&bincode::serialize(&index).expect("serialize"))
                 .expect("deserialize");
         assert!(loaded.has_noncanonical_numeric_string() && loaded.has_bool_key());
+        assert!(loaded.has_blob_key(), "the load path rebuilds the blob flag");
 
         // Removal never clears (monotonic by contract); clear resets.
         index.remove(numeric.as_bytes(), "d3");
@@ -401,5 +428,6 @@ mod tests {
         index.clear();
         assert!(!index.has_noncanonical_numeric_string() && !index.has_bool_key());
         assert!(!index.has_numeric_string());
+        assert!(!index.has_blob_key());
     }
 }
