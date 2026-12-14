@@ -342,12 +342,17 @@ pub fn compare_values(a: &Value, op: &Operator, b: &Value) -> bool {
         // filter type); this arm is defense for callers without a blob
         // manager, so the mixed pair can never fabricate equality
         // through the Ord fallback's `Equal` (the bug: every Binary Eq
-        // matched every blob field). Ne passes (a blob is never proven
-        // equal here); Eq and the ordering operators fail closed. A
-        // BlobLink against a String reaches the weight fallback below
-        // manager-less — Eq fails closed there too.
+        // matched every blob field). Every operator fails closed
+        // here: an unresolved comparison is not a verdict in either
+        // direction — "not proven equal" must never become "proven
+        // unequal" for Ne (the review's HIGH 3: read failures and
+        // the manager-less watch path matched every blob on Ne).
+        // Decided Ne verdicts come from the resolution in the matcher
+        // lanes, never from this arm. A BlobLink against a String
+        // reaches the weight fallback below manager-less — Eq fails
+        // closed there too.
         (Value::BlobLink { .. }, Value::Binary(_)) | (Value::Binary(_), Value::BlobLink { .. }) => {
-            matches!(op, Operator::Ne)
+            false
         }
         (Value::Bool(a), Value::Bool(b)) => eval_ordering(a.cmp(b), op),
         // Compatibility bridge: some older gateway payloads encoded booleans as 0/1 integers.

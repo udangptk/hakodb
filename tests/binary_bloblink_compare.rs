@@ -68,6 +68,20 @@ fn seed(db: &Hako) {
     );
 }
 
+/// HIGH 3 (re-review): an unresolved BlobLink/Binary comparison fails
+/// closed for EVERY operator — "not proven equal" is not "proven
+/// unequal", so `Ne` must not fabricate a match on the raw link.
+#[test]
+fn unresolved_mixed_pair_fails_closed_for_ne_too() {
+    use hakodb::query::filter::compare_values;
+    let link = Value::BlobLink { offset: 0, len: 9 };
+    let bin = Value::Binary(SMALL.to_vec());
+    assert!(!compare_values(&link, &Operator::Eq, &bin));
+    assert!(!compare_values(&link, &Operator::Ne, &bin));
+    assert!(!compare_values(&link, &Operator::Gt, &bin));
+    assert!(!compare_values(&bin, &Operator::Ne, &link));
+}
+
 fn eq_token(v: Value) -> Query {
     Query::new("recs").where_filter("token", Operator::Eq, v)
 }

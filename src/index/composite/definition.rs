@@ -116,6 +116,13 @@ impl CompositeIndexDefinition {
     /// machinery so index-time and query-time agree. Virtual fields
     /// (`id`/`_time`) resolve like document_values; a missing field never
     /// matches (fail-closed, same rule as the query executor).
+    ///
+    /// ponytail (#567 sibling): no blob manager reaches this layer, so
+    /// a predicate over a field the index-time doc carries as a
+    /// `BlobLink` compares the link, not the bytes — a doc that should
+    /// be indexed can be excluded. Ceiling accepted until the
+    /// composite-tree blob work scopes it; query-time resolution in
+    /// the sweep matcher does not rescue a doc excluded here.
     pub fn filter_passes(&self, doc_id: &str, doc: &crate::document::hako_doc::HakoDoc) -> bool {
         use crate::query::filter::{compare_values, FilterLogic};
         let Some(group) = &self.filter else { return true };

@@ -1408,3 +1408,50 @@ pub(crate) fn resolve_single_blob_in_worker(
         Err(e) => Value::Binary(e.into_bytes()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #538 review (finding 3): the per-row cache must serve repeat
+    /// predicates on one blob field without re-reading the blob file.
+    /// Pinned behaviorally: overwrite the blob bytes after the first
+    /// read — a second read of the same (offset, len) must still
+    /// return the first bytes (cache hit, no file re-read).
+    #[test]
+    fn blob_ctx_reads_each_blob_once_per_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "hakodb-blobctx-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::sync::Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join("blobs"))
+                .unwrap(),
+        );
+        let mgr = std::sync::Arc::new(crate::storage::blob::BlobManager::new(file, 0));
+        mgr.write_at(b"AAAA", 0).unwrap();
+
+        let mut ctx = BlobCtx::new(Some(&mgr));
+        assert_eq!(ctx.bytes(0, 4), Some(&b"AAAA"[..]));
+        mgr.write_at(b"BBBB", 0).unwrap();
+        assert_eq!(
+            ctx.bytes(0, 4),
+            Some(&b"AAAA"[..]),
+            "repeat predicate on the same blob must hit the per-row cache"
+        );
+        // A different blob re-reads.
+        mgr.write_at(b"CCCC", 8).unwrap();
+        assert_eq!(ctx.bytes(8, 4), Some(&b"CCCC"[..]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

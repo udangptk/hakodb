@@ -1572,6 +1572,7 @@ impl ParallelQueryExecutor {
                 ctx.optimized,
                 ctx.keys,
                 false,
+                &mut crate::query::executor::worker::BlobCtx::new(ctx.storage.blob_manager.as_ref()),
             )
         };
         // The winner is decoded by the worker that filters the candidate.
@@ -3740,10 +3741,20 @@ impl ParallelQueryExecutor {
                 Ok(Some(b)) => b,
                 _ => continue,
             };
-            let doc = match HakoDoc::decode(&bytes) {
+            let mut doc = match HakoDoc::decode(&bytes) {
                 Some(d) => d,
                 None => continue,
             };
+            // #538 review: admission decides on resolved values - a
+            // skeleton BlobLink false-misses identical bytes here.
+            if crate::query::executor::worker::doc_has_links(&doc) {
+                match storage.blob_manager.as_deref() {
+                    Some(bm) => {
+                        let _ = crate::query::executor::worker::inflate_blobs(&mut doc, bm);
+                    }
+                    None => continue,
+                }
+            }
             if !crate::query::filter::extras_match(&doc, extra) {
                 continue;
             }
@@ -4272,7 +4283,20 @@ impl ParallelQueryExecutor {
                                 Some(ptr) if !matches!(ptr, Pointer::Deleted { .. }) => {
                                     match storage.read_pointer_shared(ptr) {
                                         Ok(Some(b)) => HakoDoc::decode(&b)
-                                            .map(|d| crate::query::filter::extras_match(&d, extra))
+                                            .map(|mut d| {
+                                                // #538 review: resolve blob
+                                                // links before admission
+                                                // (same rule as the lane above).
+                                                if crate::query::executor::worker::doc_has_links(&d) {
+                                                    match storage.blob_manager.as_deref() {
+                                                        Some(bm) => {
+                                                            let _ = crate::query::executor::worker::inflate_blobs(&mut d, bm);
+                                                        }
+                                                        None => return false,
+                                                    }
+                                                }
+                                                crate::query::filter::extras_match(&d, extra)
+                                            })
                                             .unwrap_or(false),
                                         _ => false,
                                     }

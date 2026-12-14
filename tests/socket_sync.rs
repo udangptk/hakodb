@@ -16,7 +16,6 @@ use hakodb::config::{DurabilityMode, HakoConfig};
 use hakodb::document::hako_doc::HakoDoc;
 use hakodb::document::value::Value;
 use hakodb::engine::Hako;
-use hakodb::index::vector::Metric;
 use hakodb::socket_sync::SocketSync;
 
 fn tmp(label: &str) -> std::path::PathBuf {
